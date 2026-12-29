@@ -104,9 +104,148 @@ def info(t):
     print(paint("2", t))
 
 
+def rl(s):
+    """Tell readline that colour codes take no space."""
+    return re.sub(r"(\033\[[0-9;]*m)", "\001\\1\002", s)
+
+
+def write(t):
+    sys.stdout.write(t)
+    sys.stdout.flush()
+
+
+class Markdown:
+    """Renders text as it streams. Shell blocks get their own 'command' box."""
+
+    def __init__(self):
+        self.buf, self.fence, self.live = "", "", False
+        self.bold = self.code = False
+
+    def feed(self, text):
+        for ch in text:
+            if ch == "\n":
+                self.end_line()
+            else:
+                self.buf += ch
+                self.partial()
+
+    def inline(self, text):
+        out = []
+        for part in re.split(r"(\*\*|`)", text):
+            if part == "`":
+                self.code = not self.code
+                out.append(("\033[38;5;215m" if self.code else "\033[39m") if COLOR else "")
+            elif part == "**" and not self.code:
+                self.bold = not self.bold
+                out.append(("\033[1m" if self.bold else "\033[22m") if COLOR else "")
+            else:
+                out.append(part)
+        return "".join(out)
+
+    def reset(self):
+        self.bold = self.code = False
+        return "\033[0m" if COLOR else ""
+
+    def open(self, lang):
+        self.fence = "cmd" if mode == "agent" and lang in ("bash", "sh", "shell", "zsh") else "code"
+        if self.fence == "cmd":
+            write(paint("1;33", "╭─ ⚡ writing command") + "\n")
+        else:
+            write(paint("2", "╭─ " + (lang or "code")) + "\n")
+
+    def close(self):
+        write(paint("33" if self.fence == "cmd" else "2", "╰" + "─" * 30) + "\n")
+        self.fence = ""
+
+    def gutter(self):
+        return paint("33", "│ ") if self.fence == "cmd" else paint("2", "│ ")
+
+    def body(self, t):
+        return paint("1;97" if self.fence == "cmd" else "36", t)
+
+    def partial(self):
+        if self.fence:
+            if not self.live:
+                start = self.buf.lstrip()[:3]
+                if "```".startswith(start):
+                    return  # may be the closing fence
+                write(self.gutter())
+                self.live = True
+            write(self.body(self.buf))
+            self.buf = ""
+            return
+        if not self.live:
+            start = self.buf.lstrip()[:1]
+            if not start or start in "#>|`-*+" or start.isdigit():
+                return  # needs the whole line before it can be styled
+            self.live = True
+        cut = self.buf.rfind(" ") + 1
+        if cut and "```" not in self.buf:
+            write(self.inline(self.buf[:cut]))
+            self.buf = self.buf[cut:]
+
+    def end_line(self):
+        line, self.buf = self.buf, ""
+        live, self.live = self.live, False
+        if self.fence:
+            if live:
+                write(self.body(line) + "\n")
+            elif line.strip().startswith("```"):
+                self.close()
+            else:
+                write(self.gutter() + self.body(line) + "\n")
+            return
+        fence = re.search(r"```([\w+-]*)[ \t]*$", line)
+        if fence:
+            before = line[:fence.start()]
+            if live or before.strip():
+                self.text_line(before, live)
+            self.open(fence.group(1))
+        else:
+            self.text_line(line, live)
+
+    def text_line(self, line, live):
+        if not live:
+            head = re.match(r"^#{1,6}\s+(.*)", line)
+            item = re.match(r"^(\s*)([-*+]|\d+[.)])\s+(.*)", line)
+            if head:
+                write(paint("1;36", head.group(1)) + "\n")
+                return
+            if re.match(r"^\s*([-*_])(\s*\1){2,}\s*$", line) or re.match(r"^\s*\|[\s|:-]+\|\s*$", line):
+                write(paint("2", "─" * 40) + "\n")
+                return
+            if item:
+                mark = "•" if item.group(2) in "-*+" else item.group(2)
+                write(item.group(1) + paint("36", mark) + " ")
+                line = item.group(3)
+            elif line.startswith(">"):
+                write(paint("2", "▌ "))
+                line = line[1:].lstrip()
+            elif line.lstrip().startswith("|"):
+                line = " │ ".join(c.strip() for c in line.strip().strip("|").split("|"))
+        write(self.inline(line) + self.reset() + "\n")
+
+    def finish(self):
+        if self.buf or self.live:
+            self.end_line()
+        if self.fence:
+            self.close()
+
+
+def show_output(code, out):
+    mark = paint("32", "✓ done") if code == 0 else paint("31", "✗ exit %d" % code)
+    print(paint("2", "╭─ output ") + mark)
+    lines = out.splitlines()
+    for line in lines[:20]:
+        print(paint("2", "│ " + line))
+    if len(lines) > 20:
+        print(paint("2", "│ … %d more lines (the agent sees them)" % (len(lines) - 20)))
+    print(paint("2", "╰" + "─" * 30))
+
+
 def ask(q):
     try:
-        return input(q).strip().lower()
+        return input(rl(q)).strip().lower()
     except (EOFError, KeyboardInterrupt):
         print()
         return "n"
@@ -274,6 +413,7 @@ def stream(messages):
     req = urllib.request.Request(BASE + "/v1/chat/completions", json.dumps(body).encode(),
                                  {"Content-Type": "application/json"})
     raw = text = ""
+    md = Markdown()
     thought_shown = False
     try:
         with urllib.request.urlopen(req) as r:
@@ -293,12 +433,12 @@ def stream(messages):
                     if thought_shown:
                         print()
                         thought_shown = False
-                    print(new, end="", flush=True)
+                    md.feed(new)
                     text += new
                 if mode == "agent" and BLOCK.search(text):
                     break  # stop before the model invents the output
     finally:
-        print()
+        md.finish()
     return text
 
 
@@ -360,12 +500,13 @@ def agent(task):
         last = cmd
         risky = bool(DANGER.search(cmd))
         if risky or not auto:
-            a = ask(paint("1;33", "DANGEROUS, run? [y/N] " if risky else "run? [Y/n] "))
+            a = ask(paint("1;31", "⚠  risky command, run it? [y/N] ") if risky else paint("1;32", "▶  run it? [Y/n] "))
             if a not in (("y",) if risky else ("", "y")):
                 history.append({"role": "user", "content": "I refused that command. Stop or try another."})
                 continue
+        info("running…")
         code, out = run(cmd)
-        info(out)
+        show_output(code, out)
         history.append({"role": "user", "content": "OUTPUT (exit %d):\n%s" % (code, out)})
     info("[step limit reached]")
 
@@ -396,7 +537,7 @@ def main():
     info("/help for commands")
     while True:
         try:
-            line = input("\n%s %s> " % (mode, model[:24])).strip()
+            line = input(rl("\n%s %s %s " % (paint("1;36", mode), paint("2", model[:24]), paint("1;36", "❯")))).strip()
         except EOFError:
             break
         except KeyboardInterrupt:
