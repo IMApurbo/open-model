@@ -93,6 +93,7 @@ auto = False
 THINK = "--think" in sys.argv
 cwd = os.getcwd()
 history = []
+raw_reply = ""
 found = []
 
 
@@ -394,14 +395,40 @@ def pull(spec):
 
 
 # ---------- chat ----------
+# Many models are trained to call tools in XML or JSON. Turn those calls into a bash block.
+XML_OPEN = re.compile(r"(?:<tool_call>\s*)?<function=[\w.-]+>\s*<parameter=(?:command|cmd)>\s*")
+XML_END = re.compile(r"\s*</parameter>(?:\s*</function>)?(?:\s*</tool_call>)?")
+JSON_CALL = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
+TAGS = ("<think>", "<tool_call>", "<function=", "</parameter>")
+
+
+def json_to_block(m):
+    try:
+        call = json.loads(m.group(1))
+        args = call.get("arguments") or call.get("parameters") or {}
+        return "```bash\n%s\n```" % (args.get("command") or args["cmd"])
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return m.group(0)
+
+
 def visible(raw):
-    """Without --think, drop <think> blocks and hold back a half-received tag."""
-    if THINK:
-        return raw
-    out = re.sub(r"<think>.*?(</think>\s*|$)", "", raw, flags=re.S)
-    for n in range(6, 0, -1):
-        if out.endswith("<think>"[:n]):
-            return out[:-n]
+    """What to show and remember. Holds back half-received tags so text never changes later."""
+    out = raw if THINK else re.sub(r"<think>.*?(</think>\s*|$)", "", raw, flags=re.S)
+    if mode == "agent":
+        out = JSON_CALL.sub(json_to_block, out)
+        out, opened = XML_OPEN.subn("```bash\n", out)
+        if opened:
+            out, closed = XML_END.subn("\n```", out)
+            if not closed:
+                out = out.rstrip()
+        # a call that has started but cannot be converted yet
+        start = re.search(r"<tool_call>(?!.*</tool_call>)|<function=(?![^<]*<parameter=[^>]*>)", out, re.S)
+        if start:
+            return out[:start.start()]
+    for tag in TAGS:
+        for n in range(len(tag) - 1, 0, -1):
+            if out.endswith(tag[:n]):
+                return out[:-n].rstrip() if tag == "</parameter>" else out[:-n]
     return out
 
 
@@ -435,10 +462,14 @@ def stream(messages):
                         thought_shown = False
                     md.feed(new)
                     text += new
-                if mode == "agent" and BLOCK.search(text):
+                done = BLOCK.search(text) if mode == "agent" else None
+                if done:
+                    text = text[:done.end()]
                     break  # stop before the model invents the output
     finally:
         md.finish()
+        global raw_reply
+        raw_reply = raw
     return text
 
 
@@ -486,12 +517,17 @@ def run(cmd):
 
 def agent(task):
     history.append({"role": "user", "content": task})
-    last = None
+    last, retried = None, False
     for _ in range(MAX_STEPS):
         text = reply(SYSTEM.format(cwd=cwd, **FACTS))
         history.append({"role": "assistant", "content": text})
         m = BLOCK.search(text)
         if not m:
+            # a call in a shape we cannot read: ask once more in the right one
+            if ("<tool_call>" in raw_reply or "<function=" in raw_reply) and not retried:
+                retried = True
+                history.append({"role": "user", "content": "Wrong format. Reply with a ```bash code block."})
+                continue
             return
         cmd = m.group(1).strip()
         if cmd == last:
