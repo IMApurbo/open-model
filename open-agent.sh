@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # llama-agent.sh - tiny shell agent for small models, running directly on llama.cpp's llama-server
 #
-#   ./llama-agent.sh [model.gguf | part-of-name] [agent|chat]
+#   ./llama-agent.sh [/path/to/model.gguf] [agent|chat]     (asks for the path if omitted)
 #   ./llama-agent.sh --install          copy to ~/.local/bin/llama-agent
 #
-# Env: PORT=8080  CTX=8192 (or max)  MODELS=~/.llama-agent/models  HF_TOKEN  NO_COLOR=1
+# Env: PORT=8080  CTX=8192 (or max)  HF_TOKEN  NO_COLOR=1
 #      LLAMA_SERVER=/path/to/llama-server   LLAMA_ARGS="-ngl 99 -t 8"
 # Needs: llama-server, python3, curl
 set -euo pipefail
@@ -17,8 +17,8 @@ command -v python3 >/dev/null || { echo "python3 is required"; exit 1; }
 command -v curl >/dev/null || { echo "curl is required"; exit 1; }
 command -v "${LLAMA_SERVER:-llama-server}" >/dev/null || { echo "llama-server not found (set LLAMA_SERVER=/path)"; exit 1; }
 
-APP="$HOME/.llama-agent"; mkdir -p "$APP/models"
-cat > "$APP/agent.py" <<'PYEOF'
+# the program is passed on fd 3: nothing is written to disk and stdin stays free for typing
+exec python3 /dev/fd/3 "$@" 3<<'PYEOF'
 import atexit, getpass, json, os, re, shlex, shutil, signal, subprocess, sys, tempfile, time
 import urllib.error, urllib.parse, urllib.request
 try:
@@ -26,13 +26,11 @@ try:
 except ImportError:
     pass
 
-APP = os.path.expanduser("~/.llama-agent")
-MODELS = os.path.expanduser(os.environ.get("MODELS") or APP + "/models")
 SERVER = os.environ.get("LLAMA_SERVER") or "llama-server"
 PORT = int(os.environ.get("PORT") or 8080)
 CTX = os.environ.get("CTX") or "8192"
 BASE = "http://127.0.0.1:%d" % PORT
-LOG = APP + "/server.log"
+LOG = os.path.join(tempfile.gettempdir(), "llama-agent-%d-%d.log" % (os.getuid(), PORT))
 MAX_STEPS, TIMEOUT = 25, 300
 
 # One tool (bash) reaches every Linux program. Short rules plus one example suit small models.
@@ -81,6 +79,7 @@ DANGER = re.compile(r"\brm\s+-\w*[rf]|\bmkfs|\bdd\s+.*of=|>\s*/dev/(sd|nvme|mmc)
 COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
 srv = None
 model = ""
+model_path = ""
 mode = "agent"
 auto = False
 cwd = os.getcwd()
@@ -151,39 +150,45 @@ def start(path):
         stop()
         return False
     model = os.path.basename(path)[:-5]
+    global model_path
+    model_path = path
     history.clear()
     info("ready: %s" % model)
     return True
 
 
 # ---------- models ----------
-def local_models():
-    out = []
-    for root, _, files in os.walk(MODELS):
-        out += [os.path.join(root, f) for f in files
-                if f.endswith(".gguf") and "mmproj" not in f.lower()]
-    return sorted(out)
+def ggufs(folder):
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return []
+    return [os.path.join(folder, f) for f in names
+            if f.lower().endswith(".gguf") and "mmproj" not in f.lower()]
 
 
-def list_models():
-    ms = local_models()
-    for i, m in enumerate(ms, 1):
-        print("  %d  %s  (%.1f GB)" % (i, os.path.basename(m), os.path.getsize(m) / 1e9))
-    if not ms:
-        info("no models in %s. Try: /search qwen   then /pull 1" % MODELS)
+def full_path(p):
+    p = p.strip().strip("'\"")  # dragged-in paths arrive quoted
+    return os.path.abspath(os.path.join(cwd, os.path.expanduser(p)))
 
 
 def use(arg):
-    ms = local_models()
-    path = os.path.expanduser(arg)
-    if arg.isdigit() and 0 < int(arg) <= len(ms):
-        path = ms[int(arg) - 1]
-    elif not os.path.isfile(path):
-        hits = [m for m in ms if arg.lower() in os.path.basename(m).lower()]
-        if len(hits) != 1:
-            info("no single match for '%s'" % arg)
-            return list_models()
-        path = hits[0]
+    """Load a .gguf file, or pick one from a folder."""
+    path = full_path(arg)
+    if os.path.isdir(path):
+        ms = ggufs(path)
+        if not ms:
+            info("no .gguf files in %s" % path)
+            return
+        for i, m in enumerate(ms, 1):
+            print("  %d  %s  (%.1f GB)" % (i, os.path.basename(m), os.path.getsize(m) / 1e9))
+        n = ask("number? ")
+        if not (n.isdigit() and 0 < int(n) <= len(ms)):
+            return
+        path = ms[int(n) - 1]
+    if not os.path.isfile(path) or not path.lower().endswith(".gguf"):
+        info("not a .gguf file: %s" % path)
+        return
     start(path)
 
 
@@ -216,7 +221,15 @@ def pull(spec):
     if not hits:
         info("no '%s' file. Available:\n  %s" % (want, "\n  ".join(files) or "(no single-file gguf)"))
         return
-    dest = os.path.join(MODELS, os.path.basename(hits[0]))
+    here = os.path.dirname(model_path) or cwd
+    try:
+        folder = input("save to folder [%s]: " % here).strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return
+    folder = full_path(folder or here)
+    os.makedirs(folder, exist_ok=True)
+    dest = os.path.join(folder, os.path.basename(hits[0]))
     if not os.path.exists(dest):
         cmd = ["curl", "-L", "--fail", "-C", "-", "-o", dest + ".part",
                "https://huggingface.co/%s/resolve/main/%s" % (repo, urllib.parse.quote(hits[0]))]
@@ -325,7 +338,7 @@ def agent(task):
     info("[step limit reached]")
 
 
-HELP = """/models  /model N|name  /search WORDS  /pull N|owner/repo[:QUANT]
+HELP = """/model PATH (file or folder)  /search WORDS  /pull N|owner/repo[:QUANT]
 /agent  /chat  /new  /auto  /cd DIR  /quit"""
 
 
@@ -338,10 +351,15 @@ def main():
         mode = "chat"
     if arg:
         use(arg)
-    elif local_models():
-        start(local_models()[0])
-    else:
-        list_models()
+    while not model:
+        try:
+            path = input("path to .gguf file or folder (Enter to skip): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+        if not path:
+            break
+        use(path)
     info("/help for commands")
     while True:
         try:
@@ -360,10 +378,11 @@ def main():
                 break
             elif name == "/help":
                 print(HELP)
-            elif name == "/models" or (name == "/model" and not rest):
-                list_models()
             elif name == "/model":
-                use(rest)
+                if rest:
+                    use(rest)
+                else:
+                    info("current: %s\nusage: /model /path/to/model.gguf" % (model_path or "none"))
             elif name == "/search" and rest:
                 search(rest)
             elif name == "/pull" and rest:
@@ -384,7 +403,7 @@ def main():
             elif name in ("/search", "/pull"):
                 print(HELP)
             elif not model:
-                info("no model loaded: /models, /search, /pull")
+                info("no model loaded: /model /path/to/model.gguf")
             elif mode == "agent":
                 agent(line)
             else:
@@ -398,4 +417,3 @@ def main():
 
 main()
 PYEOF
-exec python3 "$APP/agent.py" "$@"
