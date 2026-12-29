@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # llama-agent.sh - tiny shell agent for small models, running directly on llama.cpp's llama-server
 #
-#   ./llama-agent.sh [/path/to/model.gguf] [agent|chat]     (asks for the path if omitted)
+#   ./llama-agent.sh [/path/to/model.gguf] [agent|chat] [--think]     (asks for the path if omitted)
 #   ./llama-agent.sh --install          copy to ~/.local/bin/llama-agent
 #
 # Env: PORT=8080  CTX=8192 (or max)  HF_TOKEN  NO_COLOR=1
@@ -39,18 +39,26 @@ System: {osname}, user {user}, package manager {pm}
 Installed: {tools}
 Folder: {cwd}
 
-Reply with ONE command block, then stop:
+Use a command ONLY if you need facts from this machine or must change it.
+Greetings, chat and general questions: answer in plain text, no command.
+
+Examples:
+User: hello
+You: Hi! What should I do on this machine?
+
+User: how much disk space is free?
+You:
 ```bash
 df -h /
 ```
-You get the output, then take the next step.
+Then you get the output and either run the next command or answer.
 
 Rules:
 1. Check first (ls, cat, which, systemctl status), then change, then verify.
 2. No interactive programs (nano, top, less). Use -y, --no-pager, head.
 3. Missing program: install it with the package manager. Use sudo only if needed.
 4. If a command fails, read the error and try a different way.
-5. When done, answer briefly in plain text with no code block."""
+5. Do only what was asked. When done, answer briefly with no code block."""
 
 
 def system_facts():
@@ -82,6 +90,7 @@ model = ""
 model_path = ""
 mode = "agent"
 auto = False
+THINK = "--think" in sys.argv
 cwd = os.getcwd()
 history = []
 found = []
@@ -132,6 +141,8 @@ def start(path):
         return False
     cmd = [SERVER, "-m", path, "--host", "127.0.0.1", "--port", str(PORT),
            "-c", "0" if CTX == "max" else CTX, "--jinja"]
+    if not THINK:
+        cmd += ["--reasoning-budget", "0"]
     cmd += shlex.split(os.environ.get("LLAMA_ARGS", ""))
     with open(LOG, "wb") as log:
         srv = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT,
@@ -244,12 +255,26 @@ def pull(spec):
 
 
 # ---------- chat ----------
+def visible(raw):
+    """Without --think, drop <think> blocks and hold back a half-received tag."""
+    if THINK:
+        return raw
+    out = re.sub(r"<think>.*?(</think>\s*|$)", "", raw, flags=re.S)
+    for n in range(6, 0, -1):
+        if out.endswith("<think>"[:n]):
+            return out[:-n]
+    return out
+
+
 def stream(messages):
     body = {"messages": messages, "stream": True, "cache_prompt": True,
             "temperature": 0.2 if mode == "agent" else 0.7, "max_tokens": 2048}
+    if not THINK:
+        body["chat_template_kwargs"] = {"enable_thinking": False}
     req = urllib.request.Request(BASE + "/v1/chat/completions", json.dumps(body).encode(),
                                  {"Content-Type": "application/json"})
-    text = ""
+    raw = text = ""
+    thought_shown = False
     try:
         with urllib.request.urlopen(req) as r:
             for line in r:
@@ -258,11 +283,18 @@ def stream(messages):
                     continue
                 choices = json.loads(line[5:]).get("choices") or [{}]
                 delta = choices[0].get("delta") or {}
-                if delta.get("reasoning_content"):
-                    print(paint("2", delta["reasoning_content"]), end="", flush=True)
-                piece = delta.get("content") or ""
-                print(piece, end="", flush=True)
-                text += piece
+                thought = delta.get("reasoning_content")
+                if thought and THINK:
+                    print(paint("2", thought), end="", flush=True)
+                    thought_shown = True
+                raw += delta.get("content") or ""
+                new = visible(raw)[len(text):]
+                if new:
+                    if thought_shown:
+                        print()
+                        thought_shown = False
+                    print(new, end="", flush=True)
+                    text += new
                 if mode == "agent" and BLOCK.search(text):
                     break  # stop before the model invents the output
     finally:
@@ -346,8 +378,9 @@ def main():
     global mode, auto, cwd
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
     atexit.register(stop)
-    arg = sys.argv[1] if len(sys.argv) > 1 else ""
-    if len(sys.argv) > 2 and sys.argv[2] == "chat":
+    args = [a for a in sys.argv[1:] if a != "--think"]
+    arg = args[0] if args and args[0] not in ("agent", "chat") else ""
+    if "chat" in args:
         mode = "chat"
     if arg:
         use(arg)
